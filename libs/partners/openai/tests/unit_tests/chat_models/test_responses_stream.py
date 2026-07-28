@@ -1123,6 +1123,19 @@ def test_responses_stream_completed_chunk_includes_tool_calls() -> None:
             sequence_number=4,
             type="response.function_call_arguments.done",
         ),
+        ResponseOutputItemDoneEvent(
+            item=ResponseFunctionToolCallItem(
+                id="fc_456",
+                arguments='{"location":"San Francisco"}',
+                call_id="call_456",
+                name="get_weather",
+                type="function_call",
+                status="completed",
+            ),
+            output_index=0,
+            sequence_number=5,
+            type="response.output_item.done",
+        ),
         ResponseCompletedEvent(
             response=Response(
                 id="resp_tc",
@@ -1180,23 +1193,36 @@ def test_responses_stream_completed_chunk_includes_tool_calls() -> None:
 
     mock_client.responses.create = mock_create
 
-    completed_chunk: AIMessageChunk | None = None
+    complete_chunk: AIMessageChunk | None = None
+    chunks_with_tool_calls = 0
     full: BaseMessageChunk | None = None
     with patch.object(llm, "root_client", mock_client):
         for chunk in llm.stream("what is the weather in San Francisco?"):
             assert isinstance(chunk, AIMessageChunk)
-            if chunk.chunk_position == "last":
-                completed_chunk = chunk
+            if chunk.tool_calls:
+                chunks_with_tool_calls += 1
+                complete_chunk = chunk
             full = chunk if full is None else full + chunk
 
-    assert completed_chunk is not None
-    assert len(completed_chunk.tool_calls) == 1
-    assert completed_chunk.tool_calls[0]["name"] == "get_weather"
-    assert completed_chunk.tool_calls[0]["args"] == {"location": "San Francisco"}
-    assert completed_chunk.tool_calls[0]["id"] == "call_456"
+    # Exactly one chunk carries the tool call, so summing the stream cannot
+    # double-count it.
+    assert chunks_with_tool_calls == 1
 
+    # A single chunk carries the whole function call: name, complete arguments,
+    # and call id.
+    assert complete_chunk is not None
+    assert len(complete_chunk.tool_calls) == 1
+    assert complete_chunk.tool_calls[0]["name"] == "get_weather"
+    assert complete_chunk.tool_calls[0]["args"] == {"location": "San Francisco"}
+    assert complete_chunk.tool_calls[0]["id"] == "call_456"
+
+    # Aggregating the stream must still yield exactly one tool call -- emitting the
+    # complete call on its own chunk must not double-count against the deltas.
     assert isinstance(full, AIMessageChunk)
+    assert len(full.tool_calls) == 1
     assert full.tool_calls[0]["name"] == "get_weather"
+    assert full.tool_calls[0]["args"] == {"location": "San Francisco"}
+    assert full.tool_calls[0]["id"] == "call_456"
 
 
 def test_responses_stream_tolerates_dict_response_field() -> None:
