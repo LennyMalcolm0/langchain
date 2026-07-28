@@ -4980,28 +4980,6 @@ def _coerce_chunk_response(resp: Any) -> Any:
     return resp
 
 
-def _collect_completed_tool_calls(msg, collected=[]):
-    """Collect finalized tool calls from a terminal Responses API message.
-
-    Applies to both `response.completed` and `response.incomplete` events, so that
-    the terminal chunk always carries the fully-aggregated tool calls alongside the
-    usage and response metadata already extracted from the same message.
-
-    Args:
-        msg: The `AIMessage` constructed from the terminal response payload.
-        collected: Accumulator for the tool calls found on the message.
-
-    Returns:
-        The list of tool calls present on the message.
-    """
-    try:
-        if msg.tool_calls:
-            collected = msg.tool_calls
-    except:  # noqa: E722
-        pass
-    return collected
-
-
 def _convert_responses_chunk_to_generation_chunk(
     chunk: Any,
     current_index: int,  # index in content
@@ -5115,8 +5093,7 @@ def _convert_responses_chunk_to_generation_chunk(
                 .message
             ),
         )
-        if chunk.type == "response.completed":
-            completed_tool_calls = _collect_completed_tool_calls(msg)
+        completed_tool_calls = msg.tool_calls
         if parsed := msg.additional_kwargs.get("parsed"):
             additional_kwargs["parsed"] = parsed
         usage_metadata = msg.usage_metadata

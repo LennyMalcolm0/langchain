@@ -1190,10 +1190,13 @@ def test_responses_stream_completed_chunk_includes_tool_calls() -> None:
             full = chunk if full is None else full + chunk
 
     assert completed_chunk is not None
-    assert len(completed_chunk.tool_call_chunks) > 0
+    assert len(completed_chunk.tool_calls) == 1
+    assert completed_chunk.tool_calls[0]["name"] == "get_weather"
+    assert completed_chunk.tool_calls[0]["args"] == {"location": "San Francisco"}
+    assert completed_chunk.tool_calls[0]["id"] == "call_456"
 
     assert isinstance(full, AIMessageChunk)
-    assert full.tool_call_chunks[0]["name"] == "get_weather"
+    assert full.tool_calls[0]["name"] == "get_weather"
 
 
 def test_responses_stream_tolerates_dict_response_field() -> None:
