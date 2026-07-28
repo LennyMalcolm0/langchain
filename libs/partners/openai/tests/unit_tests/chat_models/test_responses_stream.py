@@ -1050,6 +1050,181 @@ def test_responses_stream_function_call_preserves_namespace() -> None:
     )
 
 
+def test_responses_stream_completed_chunk_includes_tool_calls() -> None:
+    """The terminal chunk should expose the fully-aggregated tool calls.
+
+    Previously the `response.completed` chunk carried usage and response metadata
+    but omitted `tool_calls`, forcing consumers to re-accumulate
+    `tool_call_chunks` themselves to recover the complete function call.
+    """
+    function_call_stream = [
+        ResponseCreatedEvent(
+            response=Response(
+                id="resp_tc",
+                created_at=1749734255.0,
+                error=None,
+                incomplete_details=None,
+                instructions=None,
+                metadata={},
+                model=MODEL,
+                object="response",
+                output=[],
+                parallel_tool_calls=True,
+                temperature=1.0,
+                tool_choice="auto",
+                tools=[],
+                top_p=1.0,
+                background=False,
+                max_output_tokens=None,
+                previous_response_id=None,
+                reasoning=None,
+                service_tier="auto",
+                status="in_progress",
+                text=ResponseTextConfig(format=ResponseFormatText(type="text")),
+                truncation="disabled",
+                usage=None,
+                user=None,
+            ),
+            sequence_number=0,
+            type="response.created",
+        ),
+        ResponseOutputItemAddedEvent(
+            item=ResponseFunctionToolCallItem(
+                id="fc_456",
+                arguments="",
+                call_id="call_456",
+                name="get_weather",
+                type="function_call",
+                status="in_progress",
+            ),
+            output_index=0,
+            sequence_number=1,
+            type="response.output_item.added",
+        ),
+        ResponseFunctionCallArgumentsDeltaEvent(
+            delta='{"location":',
+            item_id="fc_456",
+            output_index=0,
+            sequence_number=2,
+            type="response.function_call_arguments.delta",
+        ),
+        ResponseFunctionCallArgumentsDeltaEvent(
+            delta='"San Francisco"}',
+            item_id="fc_456",
+            output_index=0,
+            sequence_number=3,
+            type="response.function_call_arguments.delta",
+        ),
+        ResponseFunctionCallArgumentsDoneEvent(
+            arguments='{"location":"San Francisco"}',
+            item_id="fc_456",
+            name="get_weather",
+            output_index=0,
+            sequence_number=4,
+            type="response.function_call_arguments.done",
+        ),
+        ResponseOutputItemDoneEvent(
+            item=ResponseFunctionToolCallItem(
+                id="fc_456",
+                arguments='{"location":"San Francisco"}',
+                call_id="call_456",
+                name="get_weather",
+                type="function_call",
+                status="completed",
+            ),
+            output_index=0,
+            sequence_number=5,
+            type="response.output_item.done",
+        ),
+        ResponseCompletedEvent(
+            response=Response(
+                id="resp_tc",
+                created_at=1749734255.0,
+                error=None,
+                incomplete_details=None,
+                instructions=None,
+                metadata={},
+                model=MODEL,
+                object="response",
+                output=[
+                    ResponseFunctionToolCallItem(
+                        id="fc_456",
+                        arguments='{"location":"San Francisco"}',
+                        call_id="call_456",
+                        name="get_weather",
+                        type="function_call",
+                        status="completed",
+                    ),
+                ],
+                parallel_tool_calls=True,
+                temperature=1.0,
+                tool_choice="auto",
+                tools=[],
+                top_p=1.0,
+                background=False,
+                max_output_tokens=None,
+                previous_response_id=None,
+                reasoning=None,
+                service_tier="default",
+                status="completed",
+                text=ResponseTextConfig(format=ResponseFormatText(type="text")),
+                truncation="disabled",
+                usage=ResponseUsage(
+                    input_tokens=10,
+                    input_tokens_details=InputTokensDetails(
+                        cache_write_tokens=0, cached_tokens=0
+                    ),
+                    output_tokens=20,
+                    output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+                    total_tokens=30,
+                ),
+                user=None,
+            ),
+            sequence_number=5,
+            type="response.completed",
+        ),
+    ]
+
+    llm = ChatOpenAI(model=MODEL, use_responses_api=True, output_version="responses/v1")
+    mock_client = MagicMock()
+
+    def mock_create(*args: Any, **kwargs: Any) -> MockSyncContextManager:
+        return MockSyncContextManager(function_call_stream)
+
+    mock_client.responses.create = mock_create
+
+    complete_chunk: AIMessageChunk | None = None
+    chunks_with_tool_calls = 0
+    full: BaseMessageChunk | None = None
+    with patch.object(llm, "root_client", mock_client):
+        for chunk in llm.stream("what is the weather in San Francisco?"):
+            assert isinstance(chunk, AIMessageChunk)
+            if chunk.tool_calls:
+                chunks_with_tool_calls += 1
+                complete_chunk = chunk
+            full = chunk if full is None else full + chunk
+
+    # Exactly one chunk carries the tool call, so summing the stream cannot
+    # double-count it.
+    assert chunks_with_tool_calls == 1
+
+    # A single chunk carries the whole function call: name, complete arguments,
+    # and call id.
+    assert complete_chunk is not None
+    assert len(complete_chunk.tool_calls) == 1
+    assert complete_chunk.tool_calls[0]["name"] == "get_weather"
+    assert complete_chunk.tool_calls[0]["args"] == {"location": "San Francisco"}
+    assert complete_chunk.tool_calls[0]["id"] == "call_456"
+
+    # Aggregating the stream must still yield exactly one tool call -- emitting the
+    # complete call on its own chunk must not double-count against the deltas.
+    assert isinstance(full, AIMessageChunk)
+    assert len(full.tool_calls) == 1
+    assert full.tool_calls[0]["name"] == "get_weather"
+    assert full.tool_calls[0]["args"] == {"location": "San Francisco"}
+    assert full.tool_calls[0]["id"] == "call_456"
+
+
 def test_responses_stream_tolerates_dict_response_field() -> None:
     """Regression test for `AttributeError: 'dict' object has no attribute 'id'`.
 

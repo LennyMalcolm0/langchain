@@ -5119,15 +5119,6 @@ def _convert_responses_chunk_to_generation_chunk(
         and chunk.item.type == "function_call"
     ):
         _advance(chunk.output_index)
-        tool_call_chunks.append(
-            {
-                "type": "tool_call_chunk",
-                "name": chunk.item.name,
-                "args": chunk.item.arguments,
-                "id": chunk.item.call_id,
-                "index": current_index,
-            }
-        )
         function_call_content: dict = {
             "type": "function_call",
             "name": chunk.item.name,
@@ -5159,6 +5150,27 @@ def _convert_responses_chunk_to_generation_chunk(
         tool_output["index"] = current_index
         content.append(tool_output)
     elif (
+        chunk.type == "response.output_item.done" and chunk.item.type == "function_call"
+    ):
+        # Emit the finalized tool call once, here, rather than accumulating it from
+        # `response.function_call_arguments.delta` events. `tool_call_chunks` are
+        # merged additively when chunks are summed, so a chunk carrying the complete
+        # arguments can only be emitted if the partial ones never were -- otherwise
+        # the arguments concatenate. Emitting once means this chunk holds the whole
+        # function call (name, arguments, and call id) while the aggregated message
+        # still resolves to exactly one tool call. Partial arguments remain available
+        # as they stream via the `function_call` content blocks.
+        _advance(chunk.output_index)
+        tool_call_chunks.append(
+            {
+                "type": "tool_call_chunk",
+                "name": chunk.item.name,
+                "args": chunk.item.arguments,
+                "id": chunk.item.call_id,
+                "index": current_index,
+            }
+        )
+    elif (
         chunk.type == "response.output_item.done"
         and chunk.item.type == "custom_tool_call"
     ):
@@ -5177,9 +5189,6 @@ def _convert_responses_chunk_to_generation_chunk(
         )
     elif chunk.type == "response.function_call_arguments.delta":
         _advance(chunk.output_index)
-        tool_call_chunks.append(
-            {"type": "tool_call_chunk", "args": chunk.delta, "index": current_index}
-        )
         content.append(
             {"type": "function_call", "arguments": chunk.delta, "index": current_index}
         )
