@@ -112,6 +112,7 @@ from langchain_core.utils.function_calling import (
     convert_to_openai_function,
     convert_to_openai_tool,
 )
+from langchain_core.utils.langsmith_gateway import LangSmithGatewayOAuth
 from langchain_core.utils.pydantic import (
     PydanticBaseModel,
     TypeBaseModel,
@@ -177,6 +178,17 @@ def _get_ssrf_safe_client() -> httpx.Client:
 
 
 _MODEL_PROFILES = cast(ModelProfileRegistry, _PROFILES)
+
+_LANGSMITH_GATEWAY_DEFAULT_URL = "https://gateway.smith.langchain.com/openai/v1"
+
+
+def _resolve_gateway_base_url() -> str | None:
+    raw = os.getenv("LANGSMITH_GATEWAY")
+    if raw is None or raw.lower() in ("false", "0", "no"):
+        return None
+    if raw.lower() in ("true", "1", "yes"):
+        return _LANGSMITH_GATEWAY_DEFAULT_URL
+    return raw
 
 
 def _get_default_model_profile(model_name: str) -> ModelProfile:
@@ -837,6 +849,16 @@ class BaseChatOpenAI(BaseChatModel):
 
     default_query: Mapping[str, object] | None = None
 
+    langsmith_gateway_oauth_token: SecretStr | None = Field(
+        default_factory=secret_from_env("LANGSMITH_GATEWAY_OAUTH_TOKEN", default=None),
+        exclude=True,
+    )
+    """OAuth token used to authenticate this client to LangSmith Gateway.
+
+    When set, the token is sent as an `Authorization` bearer credential and is
+    never passed to OpenAI as an API key.
+    """
+
     # Configure a custom httpx client. See the
     # [httpx documentation](https://www.python-httpx.org/api/#client) for more details.
     http_client: Any | None = Field(default=None, exclude=True)
@@ -1212,32 +1234,44 @@ class BaseChatOpenAI(BaseChatModel):
             or os.getenv("OPENAI_ORG_ID")
             or os.getenv("OPENAI_ORGANIZATION")
         )
-        self.openai_api_base = self.openai_api_base or os.getenv("OPENAI_API_BASE")
+        _gateway_base_url = _resolve_gateway_base_url()
+        _base_url_from_gateway = False
+        if self.openai_api_base is None:
+            if _gateway_base_url is not None:
+                self.openai_api_base = _gateway_base_url
+                _base_url_from_gateway = True
+            else:
+                self.openai_api_base = os.getenv("OPENAI_API_BASE")
 
-        # Enable stream_usage by default if using default base URL and client
-        if (
-            all(
-                getattr(self, key, None) is None
-                for key in (
-                    "stream_usage",
-                    "openai_proxy",
-                    "openai_api_base",
-                    "base_url",
-                    "client",
-                    "root_client",
-                    "async_client",
-                    "root_async_client",
-                    "http_client",
-                    "http_async_client",
-                )
+        # Enable stream_usage by default if using default base URL and client,
+        # or when the base URL was set by the LangSmith gateway (which proxies
+        # to OpenAI and supports streaming token usage).
+        if all(
+            getattr(self, key, None) is None
+            for key in (
+                "stream_usage",
+                "openai_proxy",
+                "client",
+                "root_client",
+                "async_client",
+                "root_async_client",
+                "http_client",
+                "http_async_client",
             )
-            and "OPENAI_BASE_URL" not in os.environ
+        ) and (
+            _base_url_from_gateway
+            or (self.openai_api_base is None and "OPENAI_BASE_URL" not in os.environ)
         ):
             self.stream_usage = True
 
         # Resolve API key from SecretStr or Callable
         sync_api_key_value: str | Callable[[], str] | None = None
         async_api_key_value: str | Callable[[], Awaitable[str]] | None = None
+
+        if self.openai_api_key is None and _base_url_from_gateway:
+            gateway_api_key = os.getenv("LANGSMITH_GATEWAY_API_KEY")
+            if gateway_api_key is not None:
+                self.openai_api_key = SecretStr(gateway_api_key)
 
         if self.openai_api_key is not None:
             # Because OpenAI and AsyncOpenAI clients support either sync or async
@@ -1255,6 +1289,14 @@ class BaseChatOpenAI(BaseChatModel):
         }
         if self.max_retries is not None:
             client_params["max_retries"] = self.max_retries
+        gateway_oauth_auth = (
+            LangSmithGatewayOAuth(self.langsmith_gateway_oauth_token.get_secret_value())
+            if self.langsmith_gateway_oauth_token is not None and _base_url_from_gateway
+            else None
+        )
+        if gateway_oauth_auth is not None and sync_api_key_value is None:
+            sync_api_key_value = "langsmith-gateway-oauth"
+            async_api_key_value = "langsmith-gateway-oauth"
 
         if self.openai_proxy and (self.http_client or self.http_async_client):
             openai_proxy = self.openai_proxy
@@ -1295,14 +1337,25 @@ class BaseChatOpenAI(BaseChatModel):
                         proxy=self.openai_proxy,
                         verify=global_ssl_context,
                         socket_options=resolved_socket_options,
+                        auth=gateway_oauth_auth,
                     )
-                sync_specific = {
-                    "http_client": self.http_client
-                    or _get_default_httpx_client(
+                if self.http_client:
+                    default_http_client = self.http_client
+                elif gateway_oauth_auth is not None:
+                    default_http_client = _get_default_httpx_client(
                         self.openai_api_base,
                         self.request_timeout,
                         resolved_socket_options,
-                    ),
+                        auth=gateway_oauth_auth,
+                    )
+                else:
+                    default_http_client = _get_default_httpx_client(
+                        self.openai_api_base,
+                        self.request_timeout,
+                        resolved_socket_options,
+                    )
+                sync_specific = {
+                    "http_client": default_http_client,
                     "api_key": sync_api_key_value,
                 }
                 self.root_client = openai.OpenAI(**client_params, **sync_specific)  # type: ignore[arg-type]
@@ -1313,14 +1366,25 @@ class BaseChatOpenAI(BaseChatModel):
                     proxy=self.openai_proxy,
                     verify=global_ssl_context,
                     socket_options=resolved_socket_options,
+                    auth=gateway_oauth_auth,
                 )
-            async_specific = {
-                "http_client": self.http_async_client
-                or _get_default_async_httpx_client(
+            if self.http_async_client:
+                default_async_http_client = self.http_async_client
+            elif gateway_oauth_auth is not None:
+                default_async_http_client = _get_default_async_httpx_client(
                     self.openai_api_base,
                     self.request_timeout,
                     resolved_socket_options,
-                ),
+                    auth=gateway_oauth_auth,
+                )
+            else:
+                default_async_http_client = _get_default_async_httpx_client(
+                    self.openai_api_base,
+                    self.request_timeout,
+                    resolved_socket_options,
+                )
+            async_specific = {
+                "http_client": default_async_http_client,
                 "api_key": async_api_key_value,
             }
             self.root_async_client = openai.AsyncOpenAI(
